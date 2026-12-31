@@ -519,32 +519,47 @@ class Builder {
 		return this.options.hidden || node.visibility !== false;
 	}
 	// Height range, width and depth of the elements directly inside a group, relative to an origin
-	limbBounds(group, origin) {
+	// With a height, also returns the front and back of the limb at that height
+	limbBounds(group, origin, height) {
 		let min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+		let front = Infinity, back = -Infinity;
 		for (let node of group.children || []) {
-			let points;
+			let points, edges = [];
 			if (!(node instanceof Cube || node instanceof Mesh) || !this.isExported(node)) continue;
 			if (node instanceof Cube) {
 				points = [];
 				for (let i = 0; i < 8; i++) {
 					points.push([0, 1, 2].map(axis => (i >> axis & 1 ? node.to : node.from)[axis] - node.origin[axis]));
+					for (let bit of [1, 2, 4]) if (!(i & bit)) edges.push([i, i | bit]);
 				}
 			} else {
-				points = Object.values(node.vertices);
+				let keys = Object.keys(node.vertices);
+				points = keys.map(key => node.vertices[key]);
+				for (let fkey in node.faces) {
+					let corners = node.faces[fkey].vertices.map(key => keys.indexOf(key)).filter(i => i != -1);
+					corners.forEach((a, i) => corners.slice(i + 1).forEach(b => edges.push([a, b])));
+				}
 			}
 			let matrix = turnedRotation(node);
-			for (let point of points) {
-				let p = add(applyMatrix(matrix, turn(point)), turn(sub(node.origin, origin)));
+			points = points.map(point => add(applyMatrix(matrix, turn(point)), turn(sub(node.origin, origin))));
+			if (height !== undefined) for (let [i, j] of edges) {
+				let a = points[i], b = points[j];
+				if ((a[1] - height) * (b[1] - height) >= 0) continue;
+				let z = a[2] + (b[2] - a[2]) * (height - a[1]) / (b[1] - a[1]);
+				front = Math.min(front, z);
+				back = Math.max(back, z);
+			}
+			for (let p of points) {
 				for (let i = 0; i < 3; i++) {
 					min[i] = Math.min(min[i], p[i]);
 					max[i] = Math.max(max[i], p[i]);
 				}
 			}
 		}
-		return max[1] >= min[1] ? {min, max} : null;
+		return max[1] >= min[1] ? {min, max, front, back} : null;
 	}
 	// parent: {offset, origin} of a bending parent part
-	setupBend(group, part, origin, parent) {
+	setupBend(group, part, origin, parent, parent_origin) {
 		if (!this.options.bends) return;
 		let bounds = this.limbBounds(group, origin);
 		if (parent) {
@@ -573,6 +588,18 @@ class Builder {
 		part.bend = {offset, end_offset: round(offset - min[1]), part: 'lower', axis: 'x', direction_min: 0};
 		if (type == 'elbow') part.bend.invert = true;
 		this.stats.bends++;
+		// Mine-imator bends around the pivot point. If that is not in the middle of the limb, the limb would be
+		// torn apart, so move the pivot point to the front or back. The model itself stays where it is.
+		let {front, back} = this.limbBounds(group, origin, offset);
+		if (!(back >= front)) [front, back] = [min[2], max[2]];
+		let shift = (front + back) / 2;
+		// Pivot points near the middle are left alone, because parts like straps or toes can throw off the measurement
+		if (Math.abs(shift) > Math.max(0.05, (back - front) * 0.2)) {
+			let moved = [0, 0, shift];
+			if (part.rotation) moved = applyMatrix(turnedRotation(group), moved);
+			part.position = roundAll(add(turn(sub(origin, parent_origin)), moved));
+			origin[2] -= shift;
+		}
 		return {offset, origin, bend: part.bend};
 	}
 	exportChildren(nodes, parent_part, model, parent_origin, parent_bend) {
@@ -594,7 +621,7 @@ class Builder {
 				}
 				target.parts = target.parts || [];
 				target.parts.push(part);
-				let bend = node instanceof Group ? this.setupBend(node, part, origin, parent_bend) : undefined;
+				let bend = node instanceof Group ? this.setupBend(node, part, origin, parent_bend, parent_origin) : undefined;
 				if (bend && parent_bend) {
 					// Both have to bend around the same axis
 					origin[2] = parent_origin[2];
@@ -1215,7 +1242,7 @@ BBPlugin.register(PLUGIN_ID, {
 	description: 'Export .mimodel files for Mine-imator with 3D skin layers and meshes',
 	about: 'Use **File > Export > Export Mine-imator Model**. On desktop, the model is saved with its textures next to it. In the web app you get a .zip: extract it first, then open the .mimodel in Mine-imator. Keep the texture files next to it.\n\nCubes named like a skin layer, or inflated around another cube, become real 3D pixels that follow skin changes in Mine-imator. Groups named like an arm or a leg get an elbow or knee bend. Mesh faces that are not rectangles are drawn onto an extra texture.',
 	tags: ['Exporter', 'Animation'],
-	version: '1.2.0',
+	version: '1.2.1',
 	min_version: '5.0.0',
 	variant: 'both',
 	onload() {

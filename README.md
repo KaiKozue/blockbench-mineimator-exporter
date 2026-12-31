@@ -48,6 +48,7 @@ To override the automatic choices, select a cube (**Mine-imator 3D pixels**) or 
 - Every face that cannot be joined with its neighbors becomes one shape, and Mine-imator draws each shape separately. A 48-sided sphere becomes 1152 shapes. The plugin warns above 1500. That number is an estimate, not a measured limit.
 - Smooth shading is not possible, so smooth meshes look flat.
 - Meshes on an armature are exported in their resting shape, without the bones.
+- Mine-imator bends a limb around its pivot point. If the pivot is far in front of or behind the limb, the exporter moves it to the middle. The look of the model does not change.
 - Bends are only added to limbs that hang straight down from their pivot point. Rigs with a separate forearm or lower leg group are left as they are.
 - Splines, billboards and animations are not exported.
 
