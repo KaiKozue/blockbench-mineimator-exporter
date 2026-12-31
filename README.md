@@ -15,7 +15,13 @@ Or choose **Load Plugin from URL** and paste this link:
 https://raw.githubusercontent.com/KaiKozue/blockbench-mineimator-exporter/main/mineimator_exporter.js
 ```
 
+## Update
+
+Reload the plugin in **File > Plugins**, or install it again.
+
 ## Export
+
+Existing models work as they are, whether they use cubes, meshes or both. Meshes do not have to be in a group, can use several textures, and are exported in a plain color if they have no texture. Faces set to "Transparent" are left out.
 
 Choose **File > Export > Export Mine-imator Model**.
 
@@ -39,7 +45,9 @@ To override the automatic choices, select a cube (**Mine-imator 3D pixels**) or 
 `.mimodel` files only support boxes and flat rectangles, so:
 
 - Mesh faces that are not rectangles are drawn onto an extra texture with transparent cutouts. They do not change when you swap skins, and their edges are slightly pixelated.
-- Very dense meshes can be slow in Mine-imator.
+- Every face that cannot be joined with its neighbors becomes one shape, and Mine-imator draws each shape separately. A 48-sided sphere becomes 1152 shapes. The plugin warns above 1500. That number is an estimate, not a measured limit.
+- Smooth shading is not possible, so smooth meshes look flat.
+- Meshes on an armature are exported in their resting shape, without the bones.
 - Bends are only added to limbs that hang straight down from their pivot point. Rigs with a separate forearm or lower leg group are left as they are.
 - Splines, billboards and animations are not exported.
 

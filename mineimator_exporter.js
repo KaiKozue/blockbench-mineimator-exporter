@@ -13,6 +13,8 @@
 
 const PLUGIN_ID = 'mineimator_exporter';
 const MAX_PAGE = 4096;
+// Faces that would need more pixels than this get fewer pixels per unit
+const MAX_FACE_PIXELS = 1024 * 1024;
 const FACES = ['north', 'east', 'south', 'west', 'up', 'down'];
 const EPS = 1e-4;
 
@@ -115,8 +117,9 @@ class TextureSet {
 		this.names.add(name.toLowerCase());
 		return name;
 	}
-	get(tex) {
-		let key = tex ? tex.uuid : 'blank';
+	// Elements without a texture get a plain texture in the color that Blockbench shows them in
+	get(tex, color = 0) {
+		let key = tex ? tex.uuid : 'blank_' + color;
 		if (this.entries.has(key)) return this.entries.get(key);
 		let entry;
 		if (tex) {
@@ -131,10 +134,9 @@ class TextureSet {
 			let canvas = document.createElement('canvas');
 			canvas.width = canvas.height = 16;
 			let ctx = canvas.getContext('2d');
-			ctx.fillStyle = '#c8ccd4';
+			ctx.fillStyle = (typeof markerColors != 'undefined' && markerColors[color % markerColors.length]?.pastel) || '#c8ccd4';
 			ctx.fillRect(0, 0, 16, 16);
-			let uv_size = [Project.texture_width || 16, Project.texture_height || 16];
-			let side = Math.max(...uv_size);
+			let side = Math.max(16, Project.texture_width || 16, Project.texture_height || 16);
 			entry = {key, blank: true, uv_size: [side, side], wrap: 'clamp', name: this.uniqueName('blank'), canvas};
 		}
 		// Texture pixels per UV unit
@@ -201,7 +203,7 @@ class Baker {
 	add(tris, normal, shape, place, up) {
 		this.patches.push({tris, normal, shape, place, up});
 	}
-	layout(patch, detail) {
+	layout(patch, detail, max_density) {
 		let {tris, normal: N} = patch;
 		let largest = tris[0], largest_area = -1;
 		for (let tri of tris) {
@@ -212,15 +214,29 @@ class Baker {
 			}
 		}
 		let points = tris.flatMap(t => t.p);
+		// Do not lose the detail of high resolution textures
+		let native = 0, total_area = 0;
+		for (let {p, entry, affine} of tris) {
+			let area = len(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+			total_area += area;
+			if (entry.blank || !affine) continue;
+			// Texture pixels per unit in the direction where they are the smallest
+			let a = mul(affine.A, 1/entry.density[0]), b = mul(affine.B, 1/entry.density[1]);
+			let aa = dot(a, a), bb = dot(b, b), ab = dot(a, b);
+			let smallest = Math.sqrt(Math.max(0, (aa + bb - Math.hypot(aa - bb, 2*ab)) / 2));
+			native = Math.max(native, 1 / Math.max(smallest, 1e-3));
+		}
+		detail = Math.min(detail, Math.sqrt(MAX_FACE_PIXELS / Math.max(total_area, 1e-6)));
+		let density = Math.min(max_density, Math.max(detail, native));
 		let X, Y, dx, dy, phase;
 		let affine = largest.affine;
 		if (affine && isOrthogonal(affine)) {
 			// Keep the baked pixels on the grid of the original ones
 			X = norm(affine.A);
 			Y = cross(N, X);
-			let native = [largest.entry.density[0] / len(affine.A), largest.entry.density[1] / len(affine.B)];
-			dx = native[0] * Math.max(1, Math.ceil(detail / native[0] - 0.01));
-			dy = native[1] * Math.max(1, Math.ceil(detail / native[1] - 0.01));
+			let pixel = [largest.entry.density[0] / len(affine.A), largest.entry.density[1] / len(affine.B)];
+			dx = pixel[0] * Math.max(1, Math.ceil(detail / pixel[0] - 0.01));
+			dy = pixel[1] * Math.max(1, Math.ceil(detail / pixel[1] - 0.01));
 			phase = [dot(affine.C, X) * dx, dot(affine.C, Y) * dy];
 		}
 		let bounds = () => {
@@ -229,13 +245,13 @@ class Baker {
 		};
 		// Bending happens along the height of a plane, so planes in bending limbs have to stand upright
 		let upright = patch.up && Math.abs(dot(patch.up, N)) < 0.8 && norm(cross(patch.up, N));
-		if (upright && !(X && Y && dot(Y, cross(N, upright)) > 0.95 && dx <= 256 && dy <= 256)) {
+		if (upright && !(X && Y && dot(Y, cross(N, upright)) > 0.95 && dx <= max_density && dy <= max_density)) {
 			X = upright;
 			Y = cross(N, X);
-			dx = dy = detail;
+			dx = dy = density;
 			let b = bounds();
 			phase = [b[0]*dx, b[1]*dy];
-		} else if (!X || dx > 256 || dy > 256) {
+		} else if (!X || dx > max_density || dy > max_density) {
 			let best = Infinity, best_X;
 			for (let tri of tris) for (let i = 0; i < 3; i++) {
 				let edge = sub(tri.p[(i+1)%3], tri.p[i]);
@@ -251,7 +267,7 @@ class Baker {
 			}
 			X = best_X;
 			Y = cross(N, X);
-			dx = dy = detail;
+			dx = dy = density;
 			let b = bounds();
 			phase = [b[0]*dx, b[1]*dy];
 		}
@@ -295,7 +311,7 @@ class Baker {
 		if (!patches.length) return;
 		let detail = this.detail;
 		for (;;) {
-			patches.forEach(p => this.layout(p, detail));
+			patches.forEach(p => this.layout(p, detail, detail * 4));
 			let area = patches.reduce((sum, p) => sum + (p.w+1) * (p.h+1), 0);
 			if (area < MAX_PAGE * MAX_PAGE * 0.8 || detail <= 2) break;
 			detail /= 2;
@@ -420,6 +436,9 @@ class Builder {
 		this.warnings = [];
 		this.flat_layers = [];
 		this.missing_textures = 0;
+		this.transparent_faces = 0;
+		this.smooth_meshes = 0;
+		this.has_armature = false;
 		this.no_bend = [];
 	}
 	build() {
@@ -434,6 +453,7 @@ class Builder {
 			if (!entry.baked && !entry.blank) counts.set(entry, (counts.get(entry) || 0) + 1);
 		}
 		let main = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
+			|| [...this.textures.entries.values()].find(entry => entry.tex)
 			|| this.shapes[0]?.entry
 			|| this.textures.get(Texture.getDefault());
 		model.texture = main.name;
@@ -454,7 +474,12 @@ class Builder {
 		};
 	}
 	isPlayer(entry) {
-		if (Format.id != 'skin' || entry.uv_size[0] != 64 || entry.uv_size[1] != 64) return false;
+		if (entry.uv_size[0] != 64 || entry.uv_size[1] != 64) return false;
+		// Characters in other formats count as well if their face is where it is on a Minecraft skin
+		let skin_head = cube => cube.box_uv
+			? cube.uv_offset.every(n => n == 0) && [0, 1, 2].every(i => near(cube.to[i] - cube.from[i], 8))
+			: [8, 8, 16, 16].every((n, i) => near(cube.faces.north.uv[i], n));
+		if (Format.id != 'skin' && !Cube.all.some(skin_head)) return false;
 		return ['head', 'arm', 'leg'].every(part => [...this.part_names].some(name => name.toLowerCase().includes(part)));
 	}
 	collectWarnings() {
@@ -466,9 +491,13 @@ class Builder {
 		if (this.baker.used_detail < this.baker.detail) {
 			warnings.push(`Mesh detail was lowered to ${this.baker.used_detail} pixels per unit to fit the texture size limit.`);
 		}
-		if (shapes > 1500) warnings.push(`The model has ${shapes} shapes, which can be slow in Mine-imator. A simpler mesh will help.`);
-		if (this.missing_textures) warnings.push(`${this.missing_textures} face(s) have no texture and were exported in plain gray.`);
+		if (shapes > 1500) warnings.push(`The model has ${shapes} shapes, and Mine-imator draws each one separately, which can be slow. A mesh with fewer faces will help.`);
+		if (this.missing_textures) warnings.push(`${this.missing_textures} face(s) have no texture and were exported in a plain color.`);
 		if (this.flat_layers.length) warnings.push(`These cubes could not be made 3D because their UVs are not whole pixels: ${this.flat_layers.join(', ')}.`);
+		if (this.transparent_faces) warnings.push(`${this.transparent_faces} mesh face(s) are set to "Transparent" and were left out.`);
+		if (this.smooth_meshes) warnings.push('Smooth shading is not possible in Mine-imator models, so the faces of smooth meshes look flat.');
+		if (this.has_armature) warnings.push('Meshes on an armature were exported in their resting shape, without the armature bones.');
+		if (!shapes) warnings.unshift('The model is empty: there was nothing to export.');
 		let skipped = Object.keys(this.skipped).map(type => `${this.skipped[type]} ${type}`);
 		if (this.no_bend.length) warnings.push(`No bend was added to ${this.no_bend.join(', ')}, because the limb does not hang straight down from its pivot point.`);
 		if (skipped.length) warnings.push(`Not exported, because Mine-imator models have no equivalent: ${skipped.join(', ')}.`);
@@ -553,6 +582,7 @@ class Builder {
 			if (!node || typeof node == 'string') continue;
 			let is_mesh = node instanceof Mesh;
 			let is_container = node instanceof Group || node.type == 'armature';
+			if (node.type == 'armature') this.has_armature = true;
 			if (is_container) {
 				// The visibility of a group is controlled through its elements
 				if (node.export === false) continue;
@@ -599,12 +629,12 @@ class Builder {
 			}
 		}
 	}
-	faceTexture(face) {
+	faceTexture(face, color) {
 		let tex = face.getTexture();
 		if (tex === null) return null;
 		if (!(tex instanceof Texture) || tex.error) {
 			this.missing_textures++;
-			return this.textures.get(null);
+			return this.textures.get(null, color || 0);
 		}
 		return this.textures.get(tex);
 	}
@@ -748,7 +778,7 @@ class Builder {
 		for (let key of FACES) {
 			let face = cube.faces[key];
 			if (!face || face.texture === null) continue;
-			let entry = this.faceTexture(face);
+			let entry = this.faceTexture(face, cube.color);
 			if (entry) faces[key] = {face, entry};
 		}
 		let keys = Object.keys(faces);
@@ -905,24 +935,35 @@ class Builder {
 	// ---- Meshes
 	exportMesh(mesh, ctx) {
 		let options = {hide_back: false};
+		if (mesh.shading == 'smooth') this.smooth_meshes++;
 		let rects = [], loose = [];
 		for (let fkey in mesh.faces) {
 			let face = mesh.faces[fkey];
-			if (face.vertices.length < 3 || face.texture === null) continue;
-			let entry = this.faceTexture(face);
+			if (face.vertices.length < 3) continue;
+			if (face.texture === null) {
+				this.transparent_faces++;
+				continue;
+			}
+			let entry = this.faceTexture(face, mesh.color);
 			if (!entry) continue;
-			let vkeys = face.getSortedVertices();
+			// Blockbench only sorts the corners of quads
+			let vkeys = (face.vertices.length == 4 ? face.getSortedVertices() : face.vertices).filter(key => mesh.vertices[key]);
+			if (vkeys.length < 3) continue;
 			let points = vkeys.map(key => turn(mesh.vertices[key]));
-			let uvs = vkeys.map(key => (face.uv[key] || [0, 0]).slice());
+			let uvs = entry.blank
+				? this.blankUVs(points, entry)
+				: vkeys.map(key => (face.uv[key] || [0, 0]).slice());
 			let make = ids => {
 				let p = ids.map(i => points[i]), uv = ids.map(i => uvs[i]);
 				let normal = cross(sub(p[1], p[0]), sub(p[2], p[0]));
 				if (len(normal) < 1e-7) return;
 				return {p, uv, entry, normal: norm(normal), vkeys: ids.map(i => vkeys[i]), affine: solveAffine(p, uv)};
 			};
-			let tris = (vkeys.length == 3 ? [make([0, 1, 2])] : [make([0, 1, 2]), make([0, 2, 3])]).filter(Boolean);
+			let tris = [];
+			for (let i = 2; i < vkeys.length; i++) tris.push(make([0, i-1, i]));
+			tris = tris.filter(Boolean);
 			if (!tris.length) continue;
-			let rect = tris.length == 2 && this.rectOf(points, uvs, tris[0]);
+			let rect = vkeys.length == 4 && tris.length == 2 && this.rectOf(points, uvs, tris[0]);
 			if (rect && this.textures.contains(entry, ...rect) && !this.needsUpright(ctx, tris[0].affine, rect)) {
 				rects.push({rect, entry, normal: tris[0].normal, affine: tris[0].affine});
 			} else {
@@ -936,6 +977,17 @@ class Builder {
 		for (let group of this.groupCoplanar(loose)) {
 			this.bake(ctx, group, group[0].normal, options);
 		}
+	}
+	// The UVs of untextured faces do not matter, so use some that keep rectangles rectangular
+	blankUVs(points, entry) {
+		let X = norm(sub(points[1], points[0]));
+		let N = cross(X, sub(points[2], points[0]));
+		let Y = norm(cross(N, X));
+		let flat = points.map(p => [dot(sub(p, points[0]), X), dot(sub(p, points[0]), Y)]);
+		let min = [0, 1].map(i => Math.min(...flat.map(p => p[i])));
+		let size = Math.max(...flat.flatMap(p => [p[0] - min[0], p[1] - min[1]]), 1e-3);
+		let scale = (entry.uv_size[0] - 2) / size;
+		return flat.map(p => [1 + (p[0] - min[0]) * scale, 1 + (p[1] - min[1]) * scale]);
 	}
 	// UV rectangle of a quad, if it is a rectangle in space as well as on the texture
 	rectOf(points, uvs, {affine}) {
@@ -1163,7 +1215,7 @@ BBPlugin.register(PLUGIN_ID, {
 	description: 'Export .mimodel files for Mine-imator with 3D skin layers and meshes',
 	about: 'Use **File > Export > Export Mine-imator Model**. On desktop, the model is saved with its textures next to it. In the web app you get a .zip: extract it first, then open the .mimodel in Mine-imator. Keep the texture files next to it.\n\nCubes named like a skin layer, or inflated around another cube, become real 3D pixels that follow skin changes in Mine-imator. Groups named like an arm or a leg get an elbow or knee bend. Mesh faces that are not rectangles are drawn onto an extra texture.',
 	tags: ['Exporter', 'Animation'],
-	version: '1.1.0',
+	version: '1.2.0',
 	min_version: '5.0.0',
 	variant: 'both',
 	onload() {
