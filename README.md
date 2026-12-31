@@ -49,6 +49,7 @@ To override the automatic choices, select a cube (**Mine-imator 3D pixels**) or 
 - Smooth shading is not possible, so smooth meshes look flat.
 - Meshes on an armature are exported in their resting shape, without the bones.
 - Mine-imator bends a limb around its pivot point. If the pivot is far in front of or behind the limb, the exporter moves it to the middle. The look of the model does not change.
+- At a bend, Mine-imator stretches the row of pixels next to the joint, also on its own characters. The exported limbs bend like those. In Mine-imator's render settings under **Models and scenery**, **Limb bending style** set to **Realistic** spreads the bend over more pixels.
 - Bends are only added to limbs that hang straight down from their pivot point. Rigs with a separate forearm or lower leg group are left as they are.
 - Splines, billboards and animations are not exported.
 

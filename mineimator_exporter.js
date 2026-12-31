@@ -186,6 +186,19 @@ class TextureSet {
 		let i = (y * width + x) * 4;
 		return [data[i], data[i+1], data[i+2], data[i+3]];
 	}
+	isOpaque(entry, uvs) {
+		if (entry.blank) return true;
+		let {width, height, data} = this.pixels(entry);
+		let range = (axis, density, size) => {
+			let list = uvs.map(uv => uv[axis] * density);
+			return [Math.max(0, Math.floor(Math.min(...list) + 0.01)), Math.min(size, Math.ceil(Math.max(...list) - 0.01))];
+		};
+		let [x0, x1] = range(0, entry.density[0], width), [y0, y1] = range(1, entry.density[1], height);
+		for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+			if (data[(y * width + x) * 4 + 3] < 250) return false;
+		}
+		return true;
+	}
 	contains(entry, u0, v0, u1, v1) {
 		return u0 > -EPS && v0 > -EPS && u1 < entry.uv_size[0] + EPS && v1 < entry.uv_size[1] + EPS;
 	}
@@ -200,8 +213,9 @@ class Baker {
 		this.patches = [];
 	}
 	// tris: [{p: [3 points], uv: [3 uvs], entry, affine}], all on one plane
-	add(tris, normal, shape, place, up) {
-		this.patches.push({tris, normal, shape, place, up});
+	add(tris, normal, shape, place, up, two_sided) {
+		// Two sided patches get a mirrored copy on their right, which is where a block looks for the texture of its back
+		this.patches.push({tris, normal, shape, place, up, copies: two_sided ? 2 : 1});
 	}
 	layout(patch, detail, max_density) {
 		let {tris, normal: N} = patch;
@@ -272,7 +286,7 @@ class Baker {
 			phase = [b[0]*dx, b[1]*dy];
 		}
 		let b = bounds();
-		let limit = Math.max((b[2]-b[0]) * dx, (b[3]-b[1]) * dy) / (MAX_PAGE - 4);
+		let limit = Math.max((b[2]-b[0]) * dx * patch.copies, (b[3]-b[1]) * dy) / (MAX_PAGE - 8);
 		if (limit > 1) {
 			dx /= limit;
 			dy /= limit;
@@ -290,18 +304,19 @@ class Baker {
 	pack(patches, size) {
 		let left = [], x = 0, y = 0, row = 0;
 		for (let patch of patches) {
-			if (x + patch.w > size) {
+			let width = patch.w * patch.copies;
+			if (x + width > size) {
 				x = 0;
 				y += row + 1;
 				row = 0;
 			}
-			if (patch.w > size || y + patch.h > size) {
+			if (width > size || y + patch.h > size) {
 				left.push(patch);
 				continue;
 			}
 			patch.x = x;
 			patch.y = y;
-			x += patch.w + 1;
+			x += width + 1;
 			row = Math.max(row, patch.h);
 		}
 		return left;
@@ -312,7 +327,7 @@ class Baker {
 		let detail = this.detail;
 		for (;;) {
 			patches.forEach(p => this.layout(p, detail, detail * 4));
-			let area = patches.reduce((sum, p) => sum + (p.w+1) * (p.h+1), 0);
+			let area = patches.reduce((sum, p) => sum + (p.w * p.copies + 1) * (p.h+1), 0);
 			if (area < MAX_PAGE * MAX_PAGE * 0.8 || detail <= 2) break;
 			detail /= 2;
 		}
@@ -415,6 +430,7 @@ class Baker {
 						tri.uv[0][1]*b0 + tri.uv[1][1]*b1 + tri.uv[2][1]*b2
 					);
 					image.data.set(color, ((patch.y + y) * image.width + patch.x + x) * 4);
+					if (patch.copies == 2) image.data.set(color, ((patch.y + y) * image.width + patch.x + w*2 - 1 - x) * 4);
 				}
 			}
 		}
@@ -709,7 +725,7 @@ class Builder {
 
 	// ---- Planes
 	// Fills in a plane shape that shows the given UV rectangle where P = A*u + B*v + C (in element space)
-	placePlane(ctx, shape, {A, B, C, normal, rect}, {thickness = 0, center = false, inset = 0, hide_back = false} = {}) {
+	placePlane(ctx, shape, {A, B, C, normal, rect}, {thickness = 0, center = false, inset = 0, hide_back = false, joint = false} = {}) {
 		let [u0, v0, u1, v1] = rect;
 		let w = u1 - u0, h = v1 - v0;
 		let X = norm(A), Y = norm(mul(B, -1)), N = cross(X, Y);
@@ -723,6 +739,11 @@ class Builder {
 		let angles = toAngles(basis.premultiply(ctx.rotation));
 		let center_point = add(ctx.position, applyMatrix(ctx.rotation, middle));
 		let {position, offset} = this.place(ctx, basis, center_point, [len(A)*w/2, len(B)*h/2, thickness]);
+		if (joint && basis.elements[5] > 0.9999) {
+			// Mine-imator only cuts shapes correctly that start next to the bend if they start at their own position
+			position[1] -= len(B)*h/2;
+			offset[1] += len(B)*h/2;
+		}
 		let scale = [
 			(len(A)*w - inset*2) / w,
 			(len(B)*h - inset*2) / h,
@@ -738,11 +759,70 @@ class Builder {
 		shape.position = roundAll(position);
 		if (hasRotation(angles)) shape.rotation = angles;
 		if (scale.some(s => !near(s, 1, 1e-6))) shape.scale = roundAll(scale, 6);
+		if (joint) {
+			// A block without depth
+			shape.type = 'block';
+			if (basis.elements[5] > 0.9999) {
+				shape.from[1] = 0;
+				shape.to[1] = round(h);
+			}
+			shape.to[2] = shape.from[2];
+		}
 		if (mirror) shape.texture_mirror = true;
 		if (thickness) shape['3d'] = true;
 		if (hide_back) shape.hide_back = true;
 	}
+	// Mine-imator only gives blocks a proper corner at the bend, planes get pinched there. So the faces around a limb become
+	// blocks without depth where they cross the bend. The back of such a block shows the wrong part of the texture,
+	// so keep it as small as possible if the inside of the limb can be seen.
+	splitAtBend(ctx, {A, B, C, rect}, options) {
+		let whole = [{rect, options}];
+		if (!ctx.bend || !ctx.limb || options.thickness) return whole;
+		let [u0, v0, u1, v1] = rect;
+		let up = applyMatrix(ctx.rotation, norm(mul(B, -1)))[1];
+		if (up < 0.5) return whole;
+		let middle = add(add(mul(A, (u0+u1)/2), mul(B, (v0+v1)/2)), C);
+		let half = len(B) * (v1 - v0) / 2;
+		// Heights relative to the middle of the face
+		let elbow = ctx.bend.offset - add(ctx.position, applyMatrix(ctx.rotation, middle))[1];
+		let low = elbow - 0.5, high = elbow + 0.5;
+		if (low > half - 1e-3 || high < 1e-3 - half) return whole;
+		let joint = Object.assign({}, options, {joint: true});
+		if (!ctx.limb.see_inside) return [{rect, options: joint}];
+		let v = height => (v0+v1)/2 - height / len(B);
+		let pieces = [];
+		let top = v0, bottom = v1;
+		if (high < half - 0.01) {
+			top = v(high);
+			pieces.push({rect: [u0, v0, u1, top], options});
+		}
+		if (low > 0.01 - half) {
+			bottom = v(low);
+			pieces.push({rect: [u0, bottom, u1, v1], options});
+		}
+		pieces.push({rect: [u0, top, u1, bottom], options: joint});
+		return pieces;
+	}
+	// Faces that go around a limb. Single sheets are not, because both of their sides can be seen.
+	limbInfo(faces, closed) {
+		let sides = [];
+		for (let {normal} of faces) {
+			if (!sides.some(n => dot(n, normal) > 0.9)) sides.push(normal);
+		}
+		if (sides.length < 3) return null;
+		return {see_inside: !closed || faces.some(({entry, uvs}) => !this.textures.isOpaque(entry, uvs))};
+	}
 	addPlane(ctx, surface, entry, options = {}) {
+		let pieces = this.splitAtBend(ctx, surface, options);
+		if (pieces.length > 1 || pieces[0].options.joint) {
+			for (let piece of pieces) {
+				let shape = {type: 'plane', description: ctx.name};
+				this.placePlane(ctx, shape, {...surface, rect: piece.rect}, piece.options);
+				this.addShape(ctx, shape, entry);
+				this.stats.planes++;
+			}
+			return;
+		}
 		let shape = {type: 'plane', description: ctx.name};
 		this.placePlane(ctx, shape, surface, options);
 		this.addShape(ctx, shape, entry);
@@ -758,8 +838,10 @@ class Builder {
 		this.stats.baked++;
 		this.baker.add(tris, normal, shape, (shape, surface) => {
 			record.entry = surface.entry;
-			this.placePlane(ctx, shape, surface, options);
-		}, ctx.bend && this.localUp(ctx));
+			// The texture of the back is right, so these never have to be split
+			let {joint} = this.splitAtBend(ctx, surface, options).pop().options;
+			this.placePlane(ctx, shape, surface, joint ? {...options, joint} : options);
+		}, ctx.bend && this.localUp(ctx), ctx.bend && ctx.limb);
 	}
 
 	// ---- Cubes
@@ -818,6 +900,12 @@ class Builder {
 			let axis = {east: 0, west: 0, up: 1, down: 1, south: 2, north: 2}[key];
 			return [0, 1, 2].every(i => i == axis || Math.abs(size[i]) >= 1e-3);
 		});
+		if (ctx.bend && !flat) {
+			ctx.limb = this.limbInfo(visible.map(key => {
+				let {points, uvs} = this.cubeFace(cube, key, faces[key].face, from, to);
+				return {uvs, entry: faces[key].entry, normal: norm(cross(sub(points[1], points[0]), sub(points[2], points[0])))};
+			}), closed);
+		}
 		for (let key of visible) {
 			let {face, entry} = faces[key];
 			let {points, uvs} = this.cubeFace(cube, key, face, from, to);
@@ -963,7 +1051,7 @@ class Builder {
 	exportMesh(mesh, ctx) {
 		let options = {hide_back: false};
 		if (mesh.shading == 'smooth') this.smooth_meshes++;
-		let rects = [], loose = [];
+		let rects = [], loose = [], outline = [];
 		for (let fkey in mesh.faces) {
 			let face = mesh.faces[fkey];
 			if (face.vertices.length < 3) continue;
@@ -990,12 +1078,21 @@ class Builder {
 			for (let i = 2; i < vkeys.length; i++) tris.push(make([0, i-1, i]));
 			tris = tris.filter(Boolean);
 			if (!tris.length) continue;
+			outline.push({vkeys, uvs, entry, normal: tris[0].normal});
 			let rect = vkeys.length == 4 && tris.length == 2 && this.rectOf(points, uvs, tris[0]);
 			if (rect && this.textures.contains(entry, ...rect) && !this.needsUpright(ctx, tris[0].affine, rect)) {
 				rects.push({rect, entry, normal: tris[0].normal, affine: tris[0].affine});
 			} else {
 				loose.push(...tris);
 			}
+		}
+		if (ctx.bend) {
+			let edges = new Map();
+			for (let {vkeys} of outline) vkeys.forEach((key, i) => {
+				let edge = [key, vkeys[(i+1) % vkeys.length]].sort().join();
+				edges.set(edge, (edges.get(edge) || 0) + 1);
+			});
+			ctx.limb = this.limbInfo(outline, [...edges.values()].every(n => n > 1));
 		}
 		loose = this.pairTriangles(loose, rects, ctx);
 		for (let {rect, entry, normal, affine} of this.mergeRects(rects)) {
@@ -1242,7 +1339,7 @@ BBPlugin.register(PLUGIN_ID, {
 	description: 'Export .mimodel files for Mine-imator with 3D skin layers and meshes',
 	about: 'Use **File > Export > Export Mine-imator Model**. On desktop, the model is saved with its textures next to it. In the web app you get a .zip: extract it first, then open the .mimodel in Mine-imator. Keep the texture files next to it.\n\nCubes named like a skin layer, or inflated around another cube, become real 3D pixels that follow skin changes in Mine-imator. Groups named like an arm or a leg get an elbow or knee bend. Mesh faces that are not rectangles are drawn onto an extra texture.',
 	tags: ['Exporter', 'Animation'],
-	version: '1.2.1',
+	version: '1.2.2',
 	min_version: '5.0.0',
 	variant: 'both',
 	onload() {
